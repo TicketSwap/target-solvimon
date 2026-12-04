@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import gzip
 import json
@@ -779,7 +780,7 @@ def sent_log_files(folder: Path) -> list[Path]:
     Returns:
         The files, in the order they were written.
     """
-    return sorted(folder.glob("*/tickets_sold/*.tsv.gz"))
+    return sorted(folder.glob("*/tickets_sold/*.jsonl.gz"))
 
 
 def test_a_rerun_after_a_failure_sends_only_what_solvimon_is_missing(
@@ -865,15 +866,85 @@ def test_the_sent_log_is_compacted_at_the_end_of_the_run(
     assert build_sink(stub_api, sent_log_path=str(tmp_path)).sent == sink.sent
 
 
-def test_the_sent_log_is_kept_per_api_host_and_stream(
+def test_the_sent_log_is_kept_per_api_host_platform_and_stream(
     stub_api: StubSolvimonAPI,
     tmp_path: Path,
 ) -> None:
-    """Switching Solvimon environments starts from an empty log."""
-    sink = build_sink(stub_api, sent_log_path=str(tmp_path), stream_name="../etc")
+    """Switching Solvimon environments or platforms starts from an empty log."""
     host = stub_api.url.split("://")[1].replace(".", "_").replace(":", "_")
 
+    sink = build_sink(stub_api, sent_log_path=str(tmp_path), stream_name="../etc")
+    on_platform = build_sink(stub_api, sent_log_path=str(tmp_path), platform_id="plat_1")
+
     assert sink.sent_dir == f"{tmp_path}/{host}/___etc"
+    assert on_platform.sent_dir == f"{tmp_path}/{host}-plat_1/tickets_sold"
+
+
+def test_a_failed_replacement_is_not_logged_as_live(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """A replacement that never arrived can't make a later return to the old values skip."""
+    old = {"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP, "action": "replace"}
+    refused = {**old, "id": "evt-2"}
+    stub_api.reject_events("evt-2")
+    for records in ([old], [refused]):
+        sink = build_sink(stub_api, sent_log_path=str(tmp_path), action_field="action")
+        with contextlib.suppress(FatalAPIError):
+            send(sink, records)
+
+    sink = build_sink(stub_api, sent_log_path=str(tmp_path), action_field="action")
+    send(sink, [old])
+
+    assert [event["id"] for event in stub_api.ingested_events] == ["evt-1", "evt-1"]
+    assert sink.skipped_count == 0
+
+
+def test_predictions_a_run_did_not_store_are_stored_on_the_next_start(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that stops between logging a request and storing its predictions loses none."""
+    paths = {
+        "cost_prediction_path": str(tmp_path / "predictions"),
+        "sent_log_path": str(tmp_path / "sent"),
+        "derive_event_id": False,
+    }
+    record = {"reference": "ticket-0001", "timestamp": TIMESTAMP}
+    sink = build_sink(stub_api, **paths)
+
+    def fail(_events: list[dict]) -> None:
+        msg = "S3 is down"
+        raise OSError(msg)
+
+    monkeypatch.setattr(sink, "write_predictions", fail)
+    with pytest.raises(OSError, match="S3 is down"):
+        send(sink, [record])
+    assert read_predictions(tmp_path / "predictions") == []
+
+    rerun = build_sink(stub_api, **paths)
+    send(rerun, [record])
+    rerun.clean_up()
+
+    [stored] = read_predictions(tmp_path / "predictions")
+    assert [event["id"] for event in stored] == ["mdat-ticket-0001"]
+    assert len(stub_api.ingested_events) == 1
+    [compacted] = sorted((tmp_path / "sent").glob("*/tickets_sold/*.jsonl.gz"))
+    assert b"prediction" not in gzip.decompress(compacted.read_bytes())
+
+
+def test_repeats_alongside_a_replace_fail_even_when_one_is_skipped(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """A repeat whose live version would be skipped can't let the other version through."""
+    live = {"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP, "action": "replace"}
+    send(build_sink(stub_api, sent_log_path=str(tmp_path), action_field="action"), [live])
+    sink = build_sink(stub_api, sent_log_path=str(tmp_path), action_field="action")
+
+    with pytest.raises(ValueError, match="repeats reference 'ticket_1'"):
+        send(sink, [{**live, "quantity": 1}, live])
 
 
 def test_without_a_sent_log_path_nothing_is_skipped(stub_api: StubSolvimonAPI) -> None:

@@ -256,9 +256,9 @@ class TargetSolvimon(Target):
             title="Sent Log Path",
             description="Folder to record every event Solvimon accepted in, e.g. "
             "`s3://bucket/solvimon/sent_log` (S3 needs the `s3` extra). Each accepted "
-            "request appends its references with a hash of what was sent, under "
-            "`<api host>/<stream>/`, and an event whose last accepted send was identical "
-            "is skipped. A rerun after a failure then sends only what Solvimon is missing.",
+            "request is logged with a hash of each event, under `<api host>[-<platform_id>]/"
+            "<stream>/`, and an event whose last accepted send was identical is skipped. "
+            "A rerun after a failure then sends only what Solvimon is missing.",
         ),
     ).to_dict()
 
