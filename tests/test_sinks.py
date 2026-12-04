@@ -765,3 +765,122 @@ def test_without_a_cost_prediction_path_nothing_is_looked_up(
 
     assert [request.path for request in stub_api.requests] == [INGEST_PATH]
     assert stub_api.looked_up_ids == []
+
+
+TIMESTAMP = "2026-12-01T00:00:00+00:00"
+
+
+def sent_log_files(folder: Path) -> list[Path]:
+    """List the sent log files of the test stream.
+
+    Args:
+        folder: The configured `sent_log_path`.
+
+    Returns:
+        The files, in the order they were written.
+    """
+    return sorted(folder.glob("*/tickets_sold/*.tsv.gz"))
+
+
+def test_a_rerun_after_a_failure_sends_only_what_solvimon_is_missing(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """A run that fails partway is rerun from row 1, and every event arrives once."""
+    records = [
+        {"id": f"evt-{index}", "reference": f"ticket_{index}", "timestamp": TIMESTAMP}
+        for index in range(4)
+    ]
+    first = build_sink(stub_api, sent_log_path=str(tmp_path), max_retries=0)
+    send(first, records[:2])
+    stub_api.queue_statuses(503)
+    with pytest.raises(FatalAPIError, match="503"):
+        send(first, records[2:])
+
+    rerun = build_sink(stub_api, sent_log_path=str(tmp_path))
+    send(rerun, records)
+    rerun.clean_up()
+
+    assert sorted(event["id"] for event in stub_api.ingested_events) == [
+        record["id"] for record in records
+    ]
+    assert rerun.skipped_count == 2
+
+
+def test_changed_events_are_sent_again(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """Only the last accepted send counts, so a replace back to an earlier version is sent."""
+    versions = [
+        {
+            "id": "evt-1",
+            "reference": "ticket_1",
+            "timestamp": TIMESTAMP,
+            "quantity": quantity,
+            "action": action,
+        }
+        for quantity, action in ((1, "create"), (2, "replace"), (1, "replace"))
+    ]
+    for version in versions:
+        sink = build_sink(stub_api, sent_log_path=str(tmp_path), action_field="action")
+        send(sink, [version])
+        sink.clean_up()
+
+    assert [event["quantity"] for event in stub_api.ingested_events] == [1, 2, 1]
+
+
+def test_rejected_events_are_not_logged_as_sent(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """An event Solvimon refused is tried again by the next run."""
+    records = [
+        {"id": f"evt-{index}", "reference": f"ticket_{index}", "timestamp": TIMESTAMP}
+        for index in range(2)
+    ]
+    stub_api.reject_events("evt-1")
+    send(build_sink(stub_api, sent_log_path=str(tmp_path)), records)
+    stub_api.reset()
+
+    send(build_sink(stub_api, sent_log_path=str(tmp_path)), records)
+
+    assert [event["id"] for event in stub_api.ingested_events] == ["evt-1"]
+
+
+def test_the_sent_log_is_compacted_at_the_end_of_the_run(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """The per-request files are merged into one that reads back to the same log."""
+    sink = build_sink(stub_api, sent_log_path=str(tmp_path))
+    send(sink, [{"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP}])
+    send(sink, [{"id": "evt-2", "reference": "ticket_2", "timestamp": TIMESTAMP}])
+    assert len(sent_log_files(tmp_path)) == 2
+
+    sink.clean_up()
+
+    [compacted] = sent_log_files(tmp_path)
+    assert gzip.decompress(compacted.read_bytes()).decode().count("\n") == 2
+    assert build_sink(stub_api, sent_log_path=str(tmp_path)).sent == sink.sent
+
+
+def test_the_sent_log_is_kept_per_api_host_and_stream(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """Switching Solvimon environments starts from an empty log."""
+    sink = build_sink(stub_api, sent_log_path=str(tmp_path), stream_name="../etc")
+    host = stub_api.url.split("://")[1].replace(".", "_").replace(":", "_")
+
+    assert sink.sent_dir == f"{tmp_path}/{host}/___etc"
+
+
+def test_without_a_sent_log_path_nothing_is_skipped(stub_api: StubSolvimonAPI) -> None:
+    """Every run sends every event when no sent log is configured."""
+    for _ in range(2):
+        send(
+            build_sink(stub_api), [{"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP}]
+        )
+
+    assert len(stub_api.ingested_events) == 2

@@ -52,6 +52,7 @@ uv tool install git+https://github.com/ticketswap/target-solvimon.git@main
 | action_field | False | None | Record field holding `create` or `replace`. A `replace` deletes the live event with the same `reference` before ingesting. Never sent to Solvimon. |
 | extra_fields | False | `passthrough` | What to do with record fields that are not mapped to `id`, `reference` or `timestamp`: `passthrough`, `meter_properties` or `ignore`. |
 | cost_prediction_path | False | None | Folder to write the cost prediction of every ingested event to, e.g. `s3://bucket/solvimon/cost_prediction`. See below. |
+| sent_log_path | False | None | Folder to record every event Solvimon accepted in, e.g. `s3://bucket/solvimon/sent_log`, so a rerun skips events Solvimon already holds unchanged. See below. |
 
 The SDK also provides `batch_size_rows`, `add_record_metadata`, `validate_records`,
 `stream_maps` and schema flattening. A full list of supported settings and
@@ -161,6 +162,28 @@ otherwise replace its original prediction.
 
 The API key also needs `METER_DATA.VIEW`. Install the `s3` extra to write to S3; any other
 [fsspec](https://filesystem-spec.readthedocs.io/) URL, such as a local folder, works too.
+
+### Reruns after a failure
+
+Without `sent_log_path`, a run that fails partway and is rerun sends every record again, so
+the events of the requests accepted before the failure arrive twice. With it set, the target
+records each request Solvimon accepted before sending the next one:
+
+```
+<sent_log_path>/<api host>/<stream>/<UTC write time>-<random id>.tsv.gz
+```
+
+Each line holds an event `reference` and a hash of everything sent for it, its action
+included. On startup the target reads the log, keeping the newest line per reference, and
+skips a record whose event hashes the same as its last accepted send. A rerun then sends only
+what Solvimon is missing, and a changed event, or a replace back to an earlier version, is
+still sent. Events Solvimon refused aren't recorded, so they are tried again. At the end of a
+run the files are merged into one.
+
+The log only knows what this target sent: delete a stream's folder when its events are
+deleted in Solvimon some other way. The folder is per API host, so switching environments
+starts from an empty log. Events whose timestamp falls back to the time of ingestion hash
+differently on every run and are never skipped.
 
 ### Configure using environment variables
 

@@ -250,6 +250,16 @@ class TargetSolvimon(Target):
             "prediction is `PENDING` are listed under `pending/<stream>/` and looked up "
             "again at the end of every run, which needs `METER_DATA.VIEW`.",
         ),
+        th.Property(
+            "sent_log_path",
+            th.StringType(nullable=True),
+            title="Sent Log Path",
+            description="Folder to record every event Solvimon accepted in, e.g. "
+            "`s3://bucket/solvimon/sent_log` (S3 needs the `s3` extra). Each accepted "
+            "request appends its references with a hash of what was sent, under "
+            "`<api host>/<stream>/`, and an event whose last accepted send was identical "
+            "is skipped. A rerun after a failure then sends only what Solvimon is missing.",
+        ),
     ).to_dict()
 
     default_sink_class = SolvimonSink
