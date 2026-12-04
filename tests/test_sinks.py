@@ -989,26 +989,26 @@ def test_runs_sharing_a_sent_log_keep_each_others_entries(
     ]
 
 
-def test_unstored_predictions_are_stored_again_a_group_of_files_at_a_time(
+def test_only_the_newest_files_predictions_are_stored_again(
     stub_api: StubSolvimonAPI,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Recovery after a long failed run holds one group of files in memory at a time."""
+    """Repeated failed attempts don't multiply the predictions stored again."""
     monkeypatch.setattr("target_solvimon.sinks.SENT_FILES_PER_READ", 2)
     paths: dict[str, t.Any] = {
         "cost_prediction_path": str(tmp_path / "predictions"),
         "sent_log_path": str(tmp_path / "sent"),
         "derive_event_id": False,
     }
-    sink = build_sink(stub_api, **paths)
-    for index in range(3):
-        send(sink, [{"reference": f"ticket-000{index}", "timestamp": TIMESTAMP}])
+    for attempt in range(3):
+        sink = build_sink(stub_api, **paths)
+        send(sink, [{"reference": f"ticket-000{attempt}", "timestamp": TIMESTAMP}])
     written = len(read_predictions(tmp_path / "predictions"))
 
     build_sink(stub_api, **paths)
 
-    assert len(read_predictions(tmp_path / "predictions")) - written == 2
+    assert len(read_predictions(tmp_path / "predictions")) - written == 1
 
 
 def test_without_a_sent_log_path_nothing_is_skipped(stub_api: StubSolvimonAPI) -> None:

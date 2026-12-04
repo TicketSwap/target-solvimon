@@ -535,10 +535,11 @@ class SolvimonSink(BatchSink):
         """Read the fingerprint Solvimon last accepted for each reference.
 
         Files a snapshot covers are skipped, so files an interrupted compaction left
-        behind can't bring back what it had already cleared, while files another run
-        wrote meanwhile are still read. Files are read in the order they were written,
-        so the newest send of a reference wins, in groups whose cost predictions are
-        stored again before the next group is read.
+        behind can't bring back what it had already cleared. Files are read in the
+        order they were written, a group at a time, so the newest send of a reference
+        wins. Only the newest file can hold cost predictions a stopped run never stored,
+        since a run stops at the first write that fails, so only its predictions are
+        stored again.
         """
         if self.sent_fs is None:
             return
@@ -550,31 +551,30 @@ class SolvimonSink(BatchSink):
         self._sent_log_is_compact = len(self._sent_files) == 1 and self._sent_files[0].endswith(
             SNAPSHOT_FILE_SUFFIX
         )
-        stored_again = 0
+        predictions: list[dict] = []
         for start in range(0, len(current), SENT_FILES_PER_READ):
             group = current[start : start + SENT_FILES_PER_READ]
             contents = self.sent_fs.cat(group)
-            predictions: list[dict] = []
             for path in group:
                 for line in gzip.decompress(contents[path]).decode().splitlines():
                     entry = json.loads(line)
                     if "covers" in entry:
                         continue
                     if "prediction" in entry:
-                        predictions.append(entry["prediction"])
+                        if path == current[-1]:
+                            predictions.append(entry["prediction"])
                     elif entry["fingerprint"] is None:
                         self.sent.pop(entry["reference"], None)
                     else:
                         self.sent[entry["reference"]] = entry["fingerprint"]
-            self.write_predictions(predictions)
-            stored_again += len(predictions)
+        self.write_predictions(predictions)
         self.logger.info(
             "Read %d sent events of stream '%s' from %d sent log files, storing again "
             "%d cost predictions of a run that stopped",
             len(self.sent),
             self.stream_name,
             len(current),
-            stored_again,
+            len(predictions),
         )
 
     def covered_sent_files(self) -> set[str]:

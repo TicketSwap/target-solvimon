@@ -176,24 +176,35 @@ records each request Solvimon accepted before sending the next one:
 Each file lists event references with a hash of everything sent for them, action included.
 On startup the target reads the log, keeping the newest entry per reference, and skips a
 record whose event hashes the same as its last accepted send. A rerun then sends only what
-Solvimon is missing, and a changed event, or a replace back to an earlier version, is still
-sent. Events Solvimon refused aren't recorded, so they are tried again.
+Solvimon is missing, plus at most the one request that was in flight when the run stopped.
+A changed event, or a replace back to an earlier version, is still sent. Events Solvimon
+refused aren't recorded, so they are tried again.
 
 - Before a `replace` deletes a live event, its reference is cleared from the log, so a
   replacement Solvimon refuses can't leave a record of an event it no longer holds.
-- An accepted request is logged with its cost predictions before those are stored, so a run
-  that stops in between stores them on its next start, without sending the events again.
+- An accepted request is logged with its cost predictions before those are stored. A run
+  stops at the first write that fails, so only the newest file can hold predictions it never
+  stored, and the next start stores those again without sending the events.
 - At the end of a run the files it read or wrote are merged into one `.snapshot.jsonl.gz`,
   without the predictions, whose first line lists the files it merged. Readers skip those, so
-  files a partial delete leaves behind are ignored, while files another run wrote meanwhile
-  stay in the log.
-- After a failure, the log is read and its predictions stored again a group of files at a
-  time, so recovering a long run doesn't hold it all in memory.
+  files a partial delete leaves behind are ignored.
 
-The log only knows what this target sent: delete a stream's folder when its events are
-deleted in Solvimon some other way. The folder is per API host and platform, so switching
-environments starts from an empty log. Events whose timestamp falls back to the time of
-ingestion hash differently on every run and are never skipped.
+Limits:
+
+- Run one sync per stream and log folder at a time. Overlapping runs can drop each other's
+  entries when they merge the log.
+- The log needs a unique reference per event. With a static `event_reference`, or records
+  falling back to the stream name, every event shares one entry and the log skips nothing
+  useful.
+- The log keeps every reference ever sent, and each run loads and rewrites it in full: about
+  1 GiB of memory and 20 seconds per million references. An entry is only needed while its
+  event can still be sent again unchanged, so old entries can be pruned when the log grows
+  too large.
+- It only knows what this target sent: delete a stream's folder when its events are deleted
+  in Solvimon some other way. The folder is per API host and platform, so switching
+  environments starts from an empty log.
+- Events whose timestamp falls back to `_sdc_extracted_at` or to the time of ingestion hash
+  differently on every run and are never skipped.
 
 ### Configure using environment variables
 
