@@ -52,6 +52,7 @@ uv tool install git+https://github.com/ticketswap/target-solvimon.git@main
 | action_field | False | None | Record field holding `create` or `replace`. A `replace` deletes the live event with the same `reference` before ingesting. Never sent to Solvimon. |
 | extra_fields | False | `passthrough` | What to do with record fields that are not mapped to `id`, `reference` or `timestamp`: `passthrough`, `meter_properties` or `ignore`. |
 | cost_prediction_path | False | None | Folder to write the cost prediction of every ingested event to, e.g. `s3://bucket/solvimon/cost_prediction`. See below. |
+| sent_log_path | False | None | Folder to record every event Solvimon accepted in, e.g. `s3://bucket/solvimon/sent_log`, so a rerun skips events Solvimon already holds unchanged. See below. |
 
 The SDK also provides `batch_size_rows`, `add_record_metadata`, `validate_records`,
 `stream_maps` and schema flattening. A full list of supported settings and
@@ -161,6 +162,49 @@ otherwise replace its original prediction.
 
 The API key also needs `METER_DATA.VIEW`. Install the `s3` extra to write to S3; any other
 [fsspec](https://filesystem-spec.readthedocs.io/) URL, such as a local folder, works too.
+
+### Reruns after a failure
+
+Without `sent_log_path`, a run that fails partway and is rerun sends every record again, so
+the events of the requests accepted before the failure arrive twice. With it set, the target
+records each request Solvimon accepted before sending the next one:
+
+```
+<sent_log_path>/<api host>[-<platform_id>]/<stream>/<UTC write time>-<random id>.jsonl.gz
+```
+
+Each file lists event references with a hash of everything sent for them, action included.
+On startup the target reads the log, keeping the newest entry per reference, and skips a
+record whose event hashes the same as its last accepted send. A rerun then sends only what
+Solvimon is missing, plus at most the one request that was in flight when the run stopped.
+A changed event, or a replace back to an earlier version, is still sent. Events Solvimon
+refused aren't recorded, so they are tried again.
+
+- Before a `replace` deletes a live event, its reference is cleared from the log, so a
+  replacement Solvimon refuses can't leave a record of an event it no longer holds.
+- An accepted request is logged with its cost predictions before those are stored. A run
+  stops at the first write that fails, so only the newest file can hold predictions it never
+  stored, and the next start stores those again without sending the events.
+- At the end of a run the files it read or wrote are merged into one `.snapshot.jsonl.gz`,
+  without the predictions, whose first line lists the files it merged. Readers skip those, so
+  files a partial delete leaves behind are ignored.
+
+Limits:
+
+- Run one sync per stream and log folder at a time. Overlapping runs can drop each other's
+  entries when they merge the log.
+- The log needs a unique reference per event. With a static `event_reference`, or records
+  falling back to the stream name, every event shares one entry and the log skips nothing
+  useful.
+- The log keeps every reference ever sent, and each run loads and rewrites it in full: about
+  1 GiB of memory and 20 seconds per million references. An entry is only needed while its
+  event can still be sent again unchanged, so old entries can be pruned when the log grows
+  too large.
+- It only knows what this target sent: delete a stream's folder when its events are deleted
+  in Solvimon some other way. The folder is per API host and platform, so switching
+  environments starts from an empty log.
+- Events whose timestamp falls back to `_sdc_extracted_at` or to the time of ingestion hash
+  differently on every run and are never skipped.
 
 ### Configure using environment variables
 

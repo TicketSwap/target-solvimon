@@ -5,10 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import gzip
+import hashlib
+import json
 import re
 import sys
 import typing as t
 import uuid
+from urllib.parse import urlparse
 
 from fsspec.core import url_to_fs
 from fsspec.utils import get_protocol
@@ -43,6 +46,12 @@ BATCHED_AT_FIELD = "_sdc_batched_at"
 PREDICTIONS_FOLDER = "predictions"
 PENDING_FOLDER = "pending"
 PENDING_STATUS = "PENDING"
+
+SENT_FILE_SUFFIX = ".jsonl.gz"
+SNAPSHOT_FILE_SUFFIX = f".snapshot{SENT_FILE_SUFFIX}"
+SENT_FILES_PER_READ = 500
+FINGERPRINTS = "fingerprints"
+STAGED_REPLACES = "staged_replaces"
 
 # Fixed namespace for derived event ids: replaying a sync then produces the same ids,
 # so Solvimon deduplicates instead of double-billing.
@@ -171,6 +180,58 @@ def is_pending(event: dict) -> bool:
     return (event.get("cost_prediction") or {}).get("status") == PENDING_STATUS
 
 
+def safe_folder(name: str) -> str:
+    """Return a name that can't leave the folder it is used in.
+
+    Args:
+        name: A stream name or host.
+
+    Returns:
+        The name with everything but letters, digits, `_` and `-` replaced by `_`.
+    """
+    return re.sub(r"[^\w-]", "_", name)
+
+
+def fingerprint(event: dict, *, replace: bool) -> str:
+    """Return a hash of everything a send of an event delivers to Solvimon.
+
+    Args:
+        event: The event as it is sent.
+        replace: Whether it replaces the live event of its reference.
+
+    Returns:
+        A hex digest that changes whenever the event or its action does.
+    """
+    payload = serialize_json({"replace": replace, "event": event}, sort_keys=True)
+    return hashlib.blake2b(payload.encode(), digest_size=16).hexdigest()
+
+
+def write_sent_file(
+    fs: AbstractFileSystem,
+    path: str,
+    sent: dict[str, str | None],
+    predictions: list[dict] | None = None,
+    covers: list[str] | None = None,
+) -> None:
+    """Write one sent log file.
+
+    Args:
+        fs: Filesystem of the sent log.
+        path: The file to write.
+        sent: Fingerprint by reference; None marks a reference whose live event is
+            about to be deleted, so no earlier send of it counts anymore.
+        predictions: Cost predictions of the request, as they are about to be stored,
+            so a run that stops before storing them can store them on the next start.
+        covers: For a snapshot, the names of the files it merges, written as its first
+            line so readers can skip those files.
+    """
+    lines: list[dict[str, t.Any]] = [] if covers is None else [{"covers": covers}]
+    lines += [{"reference": reference, "fingerprint": value} for reference, value in sent.items()]
+    lines += [{"prediction": event} for event in predictions or []]
+    body = "".join(serialize_json(line) + "\n" for line in lines)
+    fs.pipe_file(path, gzip.compress(body.encode()))
+
+
 def file_name(suffix: str) -> str:
     """Return a unique file name that sorts in the order files are written.
 
@@ -245,8 +306,7 @@ class SolvimonSink(BatchSink):
             options = {"auto_mkdir": True} if get_protocol(prediction_path) == "file" else {}
             self.prediction_fs, root = url_to_fs(prediction_path, **options)
             self.predictions_dir = f"{root}/{PREDICTIONS_FOLDER}"
-            folder = re.sub(r"[^\w-]", "_", stream_name)
-            self.pending_dir = f"{root}/{PENDING_FOLDER}/{folder}"
+            self.pending_dir = f"{root}/{PENDING_FOLDER}/{safe_folder(stream_name)}"
 
         self.client = SolvimonClient(
             logger=self.logger,
@@ -287,6 +347,21 @@ class SolvimonSink(BatchSink):
         self._clobbered_fields: set[str] = set()
         self._warned_timestamp_fallback = False
 
+        sent_log_path: str | None = self.config.get("sent_log_path")
+        self.sent_fs: AbstractFileSystem | None = None
+        self.sent: dict[str, str] = {}
+        self._sent_log_is_compact = True
+        self._sent_files: list[str] = []
+        self.skipped_count = 0
+        if sent_log_path:
+            options = {"auto_mkdir": True} if get_protocol(sent_log_path) == "file" else {}
+            self.sent_fs, root = url_to_fs(sent_log_path, **options)
+            destination = urlparse(self.config.get("api_url", DEFAULT_API_URL)).netloc
+            if platform_id := self.config.get("platform_id"):
+                destination = f"{destination}-{platform_id}"
+            self.sent_dir = f"{root}/{safe_folder(destination)}/{safe_folder(stream_name)}"
+            self.load_sent_log()
+
     @override
     def process_record(self, record: dict, context: dict) -> None:
         """Convert a record into a Solvimon event and stage it for the batch.
@@ -298,6 +373,12 @@ class SolvimonSink(BatchSink):
         event = self.build_event(record)
         replace = self.is_replace(record)
         self.stage_reference(event["reference"], replace=replace, context=context)
+        if self.sent_fs is not None:
+            event_fingerprint = fingerprint(event, replace=replace)
+            if self.sent.get(event["reference"]) == event_fingerprint:
+                self.skipped_count += 1
+                return
+            context.setdefault(FINGERPRINTS, {})[event["reference"]] = event_fingerprint
         context.setdefault("records", []).append(event)
         if replace:
             context.setdefault(REPLACE_REFERENCES, set()).add(event["reference"])
@@ -318,13 +399,16 @@ class SolvimonSink(BatchSink):
                 events is a replace.
         """
         staged: set[str] = context.setdefault(STAGED_REFERENCES, set())
-        if reference in staged and (replace or reference in context.get(REPLACE_REFERENCES, ())):
+        staged_replaces: set[str] = context.setdefault(STAGED_REPLACES, set())
+        if reference in staged and (replace or reference in staged_replaces):
             msg = (
                 f"Stream '{self.stream_name}' repeats reference '{reference}' within one "
                 "batch alongside a replace, which can't be applied in order"
             )
             raise ValueError(msg)
         staged.add(reference)
+        if replace:
+            staged_replaces.add(reference)
 
     @override
     def process_batch(self, context: dict) -> None:
@@ -338,9 +422,13 @@ class SolvimonSink(BatchSink):
         """
         events: list[dict] = context.get("records", [])
         replaces: set[str] = context.get(REPLACE_REFERENCES, set())
+        fingerprints: dict[str, str] = context.get(FINGERPRINTS, {})
 
         for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
             chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
+            self.unlog_sent(
+                [event["reference"] for event in chunk if event["reference"] in replaces]
+            )
             deleted = set()
             for reference in (event["reference"] for event in chunk):
                 if reference not in replaces:
@@ -349,7 +437,7 @@ class SolvimonSink(BatchSink):
                     deleted.add(reference)
                 else:
                     self.logger.debug("No live event '%s' to replace", reference)
-            self.ingest(chunk, deleted)
+            self.ingest(chunk, deleted, fingerprints)
 
     def is_replace(self, record: dict) -> bool:
         """Return whether a record replaces the event Solvimon holds for its reference.
@@ -376,17 +464,23 @@ class SolvimonSink(BatchSink):
         )
         raise ValueError(msg)
 
-    def ingest(self, events: list[dict], deleted: set[str] | frozenset[str] = frozenset()) -> None:
+    def ingest(
+        self,
+        events: list[dict],
+        deleted: set[str] | frozenset[str] = frozenset(),
+        fingerprints: dict[str, str] | None = None,
+    ) -> None:
         """Send events, skipping only the ones Solvimon refuses.
 
         A refused batch is split in half and each half resent, until every refused
-        event is isolated and reported with a warning. The cost predictions of every
-        accepted request are stored before the next request is sent, so a later
-        failure can't lose them.
+        event is isolated and reported with a warning. The events of every accepted
+        request are recorded in the sent log, and their cost predictions stored,
+        before the next request is sent, so a later failure can't lose them.
 
         Args:
             events: At most :data:`MAX_EVENTS_PER_REQUEST` events.
             deleted: References whose live event was deleted to replace it.
+            fingerprints: Fingerprint of each event by reference, for the sent log.
 
         Raises:
             FatalAPIError: If Solvimon refuses a replacement whose live event was
@@ -412,8 +506,8 @@ class SolvimonSink(BatchSink):
                 )
                 return
             middle = len(events) // 2
-            self.ingest(events[:middle], deleted)
-            self.ingest(events[middle:], deleted)
+            self.ingest(events[:middle], deleted, fingerprints)
+            self.ingest(events[middle:], deleted, fingerprints)
             return
 
         acknowledged = response.get(EVENTS_KEY)
@@ -429,24 +523,171 @@ class SolvimonSink(BatchSink):
             len(events),
             self.stream_name,
         )
-        self.store_predictions(acknowledged or [])
+        accepted = events
+        if acknowledged is not None:
+            references = {event.get("reference") for event in acknowledged}
+            accepted = [event for event in events if event["reference"] in references]
+        predictions = self.stamp_predictions(acknowledged or [])
+        self.log_sent(accepted, fingerprints or {}, predictions)
+        self.write_predictions(predictions)
+
+    def load_sent_log(self) -> None:
+        """Read the fingerprint Solvimon last accepted for each reference.
+
+        Files a snapshot covers are skipped, so files an interrupted compaction left
+        behind can't bring back what it had already cleared. Files are read in the
+        order they were written, a group at a time, so the newest send of a reference
+        wins. Only the newest file can hold cost predictions a stopped run never stored,
+        since a run stops at the first write that fails, so only its predictions are
+        stored again.
+        """
+        if self.sent_fs is None:
+            return
+        self._sent_files = sorted(self.sent_fs.glob(f"{self.sent_dir}/*{SENT_FILE_SUFFIX}"))
+        if not self._sent_files:
+            return
+        covered = self.covered_sent_files()
+        current = [path for path in self._sent_files if path.rsplit("/", 1)[-1] not in covered]
+        self._sent_log_is_compact = len(self._sent_files) == 1 and self._sent_files[0].endswith(
+            SNAPSHOT_FILE_SUFFIX
+        )
+        predictions: list[dict] = []
+        for start in range(0, len(current), SENT_FILES_PER_READ):
+            group = current[start : start + SENT_FILES_PER_READ]
+            contents = self.sent_fs.cat(group)
+            for path in group:
+                for line in gzip.decompress(contents[path]).decode().splitlines():
+                    entry = json.loads(line)
+                    if "covers" in entry:
+                        continue
+                    if "prediction" in entry:
+                        if path == current[-1]:
+                            predictions.append(entry["prediction"])
+                    elif entry["fingerprint"] is None:
+                        self.sent.pop(entry["reference"], None)
+                    else:
+                        self.sent[entry["reference"]] = entry["fingerprint"]
+        self.write_predictions(predictions)
+        self.logger.info(
+            "Read %d sent events of stream '%s' from %d sent log files, storing again "
+            "%d cost predictions of a run that stopped",
+            len(self.sent),
+            self.stream_name,
+            len(current),
+            len(predictions),
+        )
+
+    def covered_sent_files(self) -> set[str]:
+        """Return the names of the sent log files that a snapshot has merged.
+
+        Returns:
+            The names every snapshot lists on its first line.
+        """
+        covered: set[str] = set()
+        if self.sent_fs is None:
+            return covered
+        for path in self._sent_files:
+            if path.endswith(SNAPSHOT_FILE_SUFFIX):
+                with self.sent_fs.open(path, "rb") as raw, gzip.open(raw) as snapshot:
+                    covered.update(json.loads(snapshot.readline())["covers"])
+        return covered
+
+    def log_sent(
+        self,
+        events: list[dict],
+        fingerprints: dict[str, str],
+        predictions: list[dict],
+    ) -> None:
+        """Record the events of one accepted request, so a rerun doesn't send them again.
+
+        The cost predictions of the request are recorded with them, so a run that stops
+        before storing those predictions stores them on its next start.
+
+        Args:
+            events: Events Solvimon accepted.
+            fingerprints: Fingerprint of each event by reference.
+            predictions: Cost predictions of the request, stamped for storing.
+        """
+        if self.sent_fs is None or not events:
+            return
+        sent = {event["reference"]: fingerprints[event["reference"]] for event in events}
+        path = f"{self.sent_dir}/{file_name(SENT_FILE_SUFFIX)}"
+        write_sent_file(self.sent_fs, path, dict(sent), predictions)
+        self._sent_files.append(path)
+        self._sent_log_is_compact = False
+        self.sent.update(sent)
+
+    def unlog_sent(self, references: list[str]) -> None:
+        """Forget the sends of references whose live event is about to be deleted.
+
+        Written before the delete, so a replacement that never arrives can't leave a
+        record that Solvimon still holds the deleted event.
+
+        Args:
+            references: References about to be replaced.
+        """
+        logged = [reference for reference in references if reference in self.sent]
+        if self.sent_fs is None or not logged:
+            return
+        path = f"{self.sent_dir}/{file_name(SENT_FILE_SUFFIX)}"
+        write_sent_file(self.sent_fs, path, dict.fromkeys(logged))
+        self._sent_files.append(path)
+        self._sent_log_is_compact = False
+        for reference in logged:
+            del self.sent[reference]
+
+    def compact_sent_log(self) -> None:
+        """Merge the sent log into one snapshot, then delete the files it replaces.
+
+        The snapshot is written first and lists the files it merges: those this run
+        read or wrote. Readers skip them, so files a failed or partial delete leaves
+        behind are ignored, while files another run wrote meanwhile stay in the log.
+        It holds no cost predictions, since the run stored them all.
+        """
+        if self.sent_fs is None or self._sent_log_is_compact:
+            return
+        path = f"{self.sent_dir}/{file_name(SNAPSHOT_FILE_SUFFIX)}"
+        covers = [file.rsplit("/", 1)[-1] for file in self._sent_files]
+        write_sent_file(self.sent_fs, path, dict(self.sent), covers=covers)
+        self.sent_fs.rm(self._sent_files)
+        self._sent_files = [path]
+        self._sent_log_is_compact = True
+
+    def stamp_predictions(self, events: list[dict]) -> list[dict]:
+        """Stamp events with `_sdc_batched_at`, so the newest row per event wins on load.
+
+        Args:
+            events: Events as Solvimon returned them.
+
+        Returns:
+            The stamped events, or none when no cost predictions are stored.
+        """
+        if self.prediction_fs is None:
+            return []
+        batched_at = dt.datetime.now(tz=dt.UTC).isoformat()
+        return [{**event, BATCHED_AT_FIELD: batched_at} for event in events]
 
     def store_predictions(self, events: list[dict]) -> None:
-        """Write the events of one accepted request with their cost prediction, in one file.
-
-        Pending ones are also listed, to be looked up again at the end of the run. Every
-        event is stamped with `_sdc_batched_at`, so the newest row per event wins however
-        the files are loaded.
+        """Stamp the events of one request and write them with their cost prediction.
 
         Args:
             events: Events as Solvimon returned them.
         """
+        self.write_predictions(self.stamp_predictions(events))
+
+    def write_predictions(self, events: list[dict]) -> None:
+        """Write stamped events with their cost prediction, in one file.
+
+        Pending ones are also listed, to be looked up again at the end of the run.
+        Writing the same stamped events twice is harmless, since they load as the same
+        rows.
+
+        Args:
+            events: Stamped events.
+        """
         if self.prediction_fs is None or not events:
             return
-        batched_at = dt.datetime.now(tz=dt.UTC).isoformat()
-        lines = "".join(
-            serialize_json({**event, BATCHED_AT_FIELD: batched_at}) + "\n" for event in events
-        )
+        lines = "".join(serialize_json(event) + "\n" for event in events)
         self.prediction_fs.pipe_file(
             f"{self.predictions_dir}/{file_name('.jsonl.gz')}",
             gzip.compress(lines.encode()),
@@ -500,9 +741,16 @@ class SolvimonSink(BatchSink):
 
     @override
     def clean_up(self) -> None:
-        """Look up pending cost predictions, then close the HTTP session."""
+        """Look up pending cost predictions, compact the sent log, then close the HTTP session."""
         super().clean_up()
         self.recheck_pending_predictions()
+        self.compact_sent_log()
+        if self.skipped_count:
+            self.logger.info(
+                "Skipped %d events of stream '%s' that Solvimon already holds unchanged",
+                self.skipped_count,
+                self.stream_name,
+            )
         self.client.close()
 
     def build_event(self, record: dict) -> dict:
