@@ -862,7 +862,9 @@ def test_the_sent_log_is_compacted_at_the_end_of_the_run(
     sink.clean_up()
 
     [compacted] = sent_log_files(tmp_path)
-    assert gzip.decompress(compacted.read_bytes()).decode().count("\n") == 2
+    header, *entries = gzip.decompress(compacted.read_bytes()).decode().splitlines()
+    assert len(json.loads(header)["covers"]) == 2
+    assert len(entries) == 2
     assert build_sink(stub_api, sent_log_path=str(tmp_path)).sent == sink.sent
 
 
@@ -947,7 +949,7 @@ def test_repeats_alongside_a_replace_fail_even_when_one_is_skipped(
         send(sink, [{**live, "quantity": 1}, live])
 
 
-def test_files_older_than_the_newest_snapshot_are_ignored(
+def test_files_a_snapshot_covers_are_ignored(
     stub_api: StubSolvimonAPI,
     tmp_path: Path,
 ) -> None:
@@ -967,6 +969,24 @@ def test_files_older_than_the_newest_snapshot_are_ignored(
     assert rerun.sent == {}
     rerun.clean_up()
     assert [path.name.endswith(".snapshot.jsonl.gz") for path in sent_log_files(tmp_path)] == [True]
+
+
+def test_runs_sharing_a_sent_log_keep_each_others_entries(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """A snapshot only replaces the files its run read or wrote, not another run's."""
+    first = build_sink(stub_api, sent_log_path=str(tmp_path))
+    second = build_sink(stub_api, sent_log_path=str(tmp_path))
+    send(first, [{"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP}])
+    send(second, [{"id": "evt-2", "reference": "ticket_2", "timestamp": TIMESTAMP}])
+    first.clean_up()
+    second.clean_up()
+
+    assert sorted(build_sink(stub_api, sent_log_path=str(tmp_path)).sent) == [
+        "ticket_1",
+        "ticket_2",
+    ]
 
 
 def test_unstored_predictions_are_stored_again_a_group_of_files_at_a_time(

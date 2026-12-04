@@ -211,6 +211,7 @@ def write_sent_file(
     path: str,
     sent: dict[str, str | None],
     predictions: list[dict] | None = None,
+    covers: list[str] | None = None,
 ) -> None:
     """Write one sent log file.
 
@@ -221,10 +222,11 @@ def write_sent_file(
             about to be deleted, so no earlier send of it counts anymore.
         predictions: Cost predictions of the request, as they are about to be stored,
             so a run that stops before storing them can store them on the next start.
+        covers: For a snapshot, the names of the files it merges, written as its first
+            line so readers can skip those files.
     """
-    lines: list[dict[str, t.Any]] = [
-        {"reference": reference, "fingerprint": value} for reference, value in sent.items()
-    ]
+    lines: list[dict[str, t.Any]] = [] if covers is None else [{"covers": covers}]
+    lines += [{"reference": reference, "fingerprint": value} for reference, value in sent.items()]
     lines += [{"prediction": event} for event in predictions or []]
     body = "".join(serialize_json(line) + "\n" for line in lines)
     fs.pipe_file(path, gzip.compress(body.encode()))
@@ -532,10 +534,10 @@ class SolvimonSink(BatchSink):
     def load_sent_log(self) -> None:
         """Read the fingerprint Solvimon last accepted for each reference.
 
-        Reading starts at the newest snapshot, which holds the whole log as it was
-        when written, so files an interrupted compaction left behind can't bring back
-        what it had already cleared. Files are read in the order they were written, so
-        the newest send of a reference wins, in groups whose cost predictions are
+        Files a snapshot covers are skipped, so files an interrupted compaction left
+        behind can't bring back what it had already cleared, while files another run
+        wrote meanwhile are still read. Files are read in the order they were written,
+        so the newest send of a reference wins, in groups whose cost predictions are
         stored again before the next group is read.
         """
         if self.sent_fs is None:
@@ -543,10 +545,11 @@ class SolvimonSink(BatchSink):
         self._sent_files = sorted(self.sent_fs.glob(f"{self.sent_dir}/*{SENT_FILE_SUFFIX}"))
         if not self._sent_files:
             return
-        snapshots = [path for path in self._sent_files if path.endswith(SNAPSHOT_FILE_SUFFIX)]
-        newest = self._sent_files.index(snapshots[-1]) if snapshots else 0
-        current = self._sent_files[newest:]
-        self._sent_log_is_compact = self._sent_files == snapshots[-1:]
+        covered = self.covered_sent_files()
+        current = [path for path in self._sent_files if path.rsplit("/", 1)[-1] not in covered]
+        self._sent_log_is_compact = len(self._sent_files) == 1 and self._sent_files[0].endswith(
+            SNAPSHOT_FILE_SUFFIX
+        )
         stored_again = 0
         for start in range(0, len(current), SENT_FILES_PER_READ):
             group = current[start : start + SENT_FILES_PER_READ]
@@ -555,6 +558,8 @@ class SolvimonSink(BatchSink):
             for path in group:
                 for line in gzip.decompress(contents[path]).decode().splitlines():
                     entry = json.loads(line)
+                    if "covers" in entry:
+                        continue
                     if "prediction" in entry:
                         predictions.append(entry["prediction"])
                     elif entry["fingerprint"] is None:
@@ -571,6 +576,21 @@ class SolvimonSink(BatchSink):
             len(current),
             stored_again,
         )
+
+    def covered_sent_files(self) -> set[str]:
+        """Return the names of the sent log files that a snapshot has merged.
+
+        Returns:
+            The names every snapshot lists on its first line.
+        """
+        covered: set[str] = set()
+        if self.sent_fs is None:
+            return covered
+        for path in self._sent_files:
+            if path.endswith(SNAPSHOT_FILE_SUFFIX):
+                with self.sent_fs.open(path, "rb") as raw, gzip.open(raw) as snapshot:
+                    covered.update(json.loads(snapshot.readline())["covers"])
+        return covered
 
     def log_sent(
         self,
@@ -619,14 +639,16 @@ class SolvimonSink(BatchSink):
     def compact_sent_log(self) -> None:
         """Merge the sent log into one snapshot, then delete the files it replaces.
 
-        The snapshot is written first and supersedes every older file, so files a
-        failed or partial delete leaves behind are ignored. It holds no cost
-        predictions, since the run stored them all.
+        The snapshot is written first and lists the files it merges: those this run
+        read or wrote. Readers skip them, so files a failed or partial delete leaves
+        behind are ignored, while files another run wrote meanwhile stay in the log.
+        It holds no cost predictions, since the run stored them all.
         """
         if self.sent_fs is None or self._sent_log_is_compact:
             return
         path = f"{self.sent_dir}/{file_name(SNAPSHOT_FILE_SUFFIX)}"
-        write_sent_file(self.sent_fs, path, dict(self.sent))
+        covers = [file.rsplit("/", 1)[-1] for file in self._sent_files]
+        write_sent_file(self.sent_fs, path, dict(self.sent), covers=covers)
         self.sent_fs.rm(self._sent_files)
         self._sent_files = [path]
         self._sent_log_is_compact = True

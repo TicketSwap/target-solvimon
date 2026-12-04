@@ -183,9 +183,10 @@ sent. Events Solvimon refused aren't recorded, so they are tried again.
   replacement Solvimon refuses can't leave a record of an event it no longer holds.
 - An accepted request is logged with its cost predictions before those are stored, so a run
   that stops in between stores them on its next start, without sending the events again.
-- At the end of a run the files are merged into one `.snapshot.jsonl.gz`, without the
-  predictions. Reading starts at the newest snapshot, so files a partial delete leaves
-  behind are ignored.
+- At the end of a run the files it read or wrote are merged into one `.snapshot.jsonl.gz`,
+  without the predictions, whose first line lists the files it merged. Readers skip those, so
+  files a partial delete leaves behind are ignored, while files another run wrote meanwhile
+  stay in the log.
 - After a failure, the log is read and its predictions stored again a group of files at a
   time, so recovering a long run doesn't hold it all in memory.
 
