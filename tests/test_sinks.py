@@ -947,6 +947,50 @@ def test_repeats_alongside_a_replace_fail_even_when_one_is_skipped(
         send(sink, [{**live, "quantity": 1}, live])
 
 
+def test_files_older_than_the_newest_snapshot_are_ignored(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+) -> None:
+    """An acceptance a partial compaction left behind can't revive a cleared reference."""
+    record = {"id": "evt-1", "reference": "ticket_1", "timestamp": TIMESTAMP}
+    first = build_sink(stub_api, sent_log_path=str(tmp_path))
+    send(first, [record])
+    [left_behind] = sent_log_files(tmp_path)
+    first.sent.clear()
+    first._sent_log_is_compact = False  # noqa: SLF001
+    first.compact_sent_log()
+    left_behind.parent.mkdir(parents=True, exist_ok=True)
+    left_behind.write_bytes(gzip.compress(b'{"reference":"ticket_1","fingerprint":"x"}\n'))
+
+    rerun = build_sink(stub_api, sent_log_path=str(tmp_path))
+
+    assert rerun.sent == {}
+    rerun.clean_up()
+    assert [path.name.endswith(".snapshot.jsonl.gz") for path in sent_log_files(tmp_path)] == [True]
+
+
+def test_unstored_predictions_are_stored_again_a_group_of_files_at_a_time(
+    stub_api: StubSolvimonAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery after a long failed run holds one group of files in memory at a time."""
+    monkeypatch.setattr("target_solvimon.sinks.SENT_FILES_PER_READ", 2)
+    paths = {
+        "cost_prediction_path": str(tmp_path / "predictions"),
+        "sent_log_path": str(tmp_path / "sent"),
+        "derive_event_id": False,
+    }
+    sink = build_sink(stub_api, **paths)
+    for index in range(3):
+        send(sink, [{"reference": f"ticket-000{index}", "timestamp": TIMESTAMP}])
+    written = len(read_predictions(tmp_path / "predictions"))
+
+    build_sink(stub_api, **paths)
+
+    assert len(read_predictions(tmp_path / "predictions")) - written == 2
+
+
 def test_without_a_sent_log_path_nothing_is_skipped(stub_api: StubSolvimonAPI) -> None:
     """Every run sends every event when no sent log is configured."""
     for _ in range(2):

@@ -48,6 +48,8 @@ PENDING_FOLDER = "pending"
 PENDING_STATUS = "PENDING"
 
 SENT_FILE_SUFFIX = ".jsonl.gz"
+SNAPSHOT_FILE_SUFFIX = f".snapshot{SENT_FILE_SUFFIX}"
+SENT_FILES_PER_READ = 500
 FINGERPRINTS = "fingerprints"
 STAGED_REPLACES = "staged_replaces"
 
@@ -530,40 +532,45 @@ class SolvimonSink(BatchSink):
     def load_sent_log(self) -> None:
         """Read the fingerprint Solvimon last accepted for each reference.
 
-        Files are read in the order they were written, so the newest send of a
-        reference wins.
+        Reading starts at the newest snapshot, which holds the whole log as it was
+        when written, so files an interrupted compaction left behind can't bring back
+        what it had already cleared. Files are read in the order they were written, so
+        the newest send of a reference wins, in groups whose cost predictions are
+        stored again before the next group is read.
         """
         if self.sent_fs is None:
             return
         self._sent_files = sorted(self.sent_fs.glob(f"{self.sent_dir}/*{SENT_FILE_SUFFIX}"))
         if not self._sent_files:
             return
-        self._sent_log_is_compact = len(self._sent_files) == 1
-        unstored_predictions: list[dict] = []
-        contents = self.sent_fs.cat(self._sent_files)
-        for path in self._sent_files:
-            for line in gzip.decompress(contents[path]).decode().splitlines():
-                entry = json.loads(line)
-                if "prediction" in entry:
-                    unstored_predictions.append(entry["prediction"])
-                    self._sent_log_is_compact = False
-                elif entry["fingerprint"] is None:
-                    self.sent.pop(entry["reference"], None)
-                else:
-                    self.sent[entry["reference"]] = entry["fingerprint"]
+        snapshots = [path for path in self._sent_files if path.endswith(SNAPSHOT_FILE_SUFFIX)]
+        newest = self._sent_files.index(snapshots[-1]) if snapshots else 0
+        current = self._sent_files[newest:]
+        self._sent_log_is_compact = self._sent_files == snapshots[-1:]
+        stored_again = 0
+        for start in range(0, len(current), SENT_FILES_PER_READ):
+            group = current[start : start + SENT_FILES_PER_READ]
+            contents = self.sent_fs.cat(group)
+            predictions: list[dict] = []
+            for path in group:
+                for line in gzip.decompress(contents[path]).decode().splitlines():
+                    entry = json.loads(line)
+                    if "prediction" in entry:
+                        predictions.append(entry["prediction"])
+                    elif entry["fingerprint"] is None:
+                        self.sent.pop(entry["reference"], None)
+                    else:
+                        self.sent[entry["reference"]] = entry["fingerprint"]
+            self.write_predictions(predictions)
+            stored_again += len(predictions)
         self.logger.info(
-            "Read %d sent events of stream '%s' from %d sent log files",
+            "Read %d sent events of stream '%s' from %d sent log files, storing again "
+            "%d cost predictions of a run that stopped",
             len(self.sent),
             self.stream_name,
-            len(self._sent_files),
+            len(current),
+            stored_again,
         )
-        if unstored_predictions:
-            self.logger.info(
-                "Storing again %d cost predictions of stream '%s' from a run that stopped",
-                len(unstored_predictions),
-                self.stream_name,
-            )
-            self.write_predictions(unstored_predictions)
 
     def log_sent(
         self,
@@ -610,15 +617,15 @@ class SolvimonSink(BatchSink):
             del self.sent[reference]
 
     def compact_sent_log(self) -> None:
-        """Merge the sent log into one file, then delete the files it replaces.
+        """Merge the sent log into one snapshot, then delete the files it replaces.
 
-        The merged file is written first, so a failure in between leaves files that
-        still read back to the same log. It holds no cost predictions, since the run
-        stored them all.
+        The snapshot is written first and supersedes every older file, so files a
+        failed or partial delete leaves behind are ignored. It holds no cost
+        predictions, since the run stored them all.
         """
         if self.sent_fs is None or self._sent_log_is_compact:
             return
-        path = f"{self.sent_dir}/{file_name(SENT_FILE_SUFFIX)}"
+        path = f"{self.sent_dir}/{file_name(SNAPSHOT_FILE_SUFFIX)}"
         write_sent_file(self.sent_fs, path, dict(self.sent))
         self.sent_fs.rm(self._sent_files)
         self._sent_files = [path]
