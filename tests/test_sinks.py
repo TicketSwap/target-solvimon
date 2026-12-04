@@ -908,7 +908,7 @@ def test_predictions_a_run_did_not_store_are_stored_on_the_next_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A run that stops between logging a request and storing its predictions loses none."""
-    paths = {
+    paths: dict[str, t.Any] = {
         "cost_prediction_path": str(tmp_path / "predictions"),
         "sent_log_path": str(tmp_path / "sent"),
         "derive_event_id": False,
@@ -996,7 +996,7 @@ def test_unstored_predictions_are_stored_again_a_group_of_files_at_a_time(
 ) -> None:
     """Recovery after a long failed run holds one group of files in memory at a time."""
     monkeypatch.setattr("target_solvimon.sinks.SENT_FILES_PER_READ", 2)
-    paths = {
+    paths: dict[str, t.Any] = {
         "cost_prediction_path": str(tmp_path / "predictions"),
         "sent_log_path": str(tmp_path / "sent"),
         "derive_event_id": False,
